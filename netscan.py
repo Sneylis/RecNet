@@ -2354,6 +2354,229 @@ def phase_discovery(ctx):
     print("  Проверено подсетей: %d (всего живых хостов: %d)" % (len(todo), alive))
 
 
+RECON_SUPERNETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+RECON_PORTS_DEFAULT = [22, 53, 80, 443, 445, 3389]
+RECON_MAX_NETS = 1024
+
+
+# ============================================================================
+#              ЭТАП 0 (-s/--scan): РАЗВЕДКА ПОДСЕТЕЙ
+# ============================================================================
+def parse_routes_windows(text):
+    """`route print -4` => список сетей (без фильтров; фильтрует вызывающий)."""
+    nets = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        try:
+            net = ipaddress.ip_network("%s/%s" % (parts[0], parts[1]), strict=False)
+        except ValueError:
+            continue
+        nets.append(str(net))
+    return nets
+
+
+def parse_routes_linux(text):
+    """`ip route` => список сетей (default пропускается сам — не парсится как сеть)."""
+    nets = []
+    for line in text.splitlines():
+        tok = line.split()
+        if not tok:
+            continue
+        try:
+            net = ipaddress.ip_network(tok[0], strict=False)
+        except ValueError:
+            continue
+        nets.append(str(net))
+    return nets
+
+
+def parse_arp_ips(text):
+    """`arp -a` (Win) / `ip neigh` (Linux) => список IPv4-соседей (первый IP в строке)."""
+    ips = []
+    for line in text.splitlines():
+        m = IP_RE.search(line)
+        if m:
+            ips.append(m.group(0))
+    return ips
+
+
+def recon_local_nets():
+    """[(cidr, desc)] — из таблицы маршрутов/интерфейсов ОС + ARP-соседей (/24-кандидаты)."""
+    nets, seen = [], set()
+
+    def add(net, desc):
+        try:
+            net = ipaddress.ip_network(net, strict=False)
+        except ValueError:
+            return
+        if net.prefixlen == 0 or net.is_loopback or net.is_multicast:
+            return
+        c = str(net)
+        if c in seen:
+            return
+        seen.add(c)
+        nets.append((c, desc))
+
+    win = platform.system() == "Windows"
+    try:
+        if win:
+            r = subprocess.run(["route", "print", "-4"], capture_output=True, text=True,
+                               timeout=30, encoding="utf-8", errors="replace")
+            for n in parse_routes_windows(r.stdout or ""):
+                add(n, "маршрут из таблицы ОС")
+        else:
+            r = subprocess.run(["ip", "route"], capture_output=True, text=True,
+                               timeout=30, encoding="utf-8", errors="replace")
+            for n in parse_routes_linux(r.stdout or ""):
+                add(n, "маршрут из таблицы ОС")
+            r2 = subprocess.run(["ip", "-o", "-4", "addr"], capture_output=True, text=True,
+                                timeout=30, encoding="utf-8", errors="replace")
+            for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+/\d+)", r2.stdout or ""):
+                add(m.group(1), "интерфейс сканера")
+    except Exception:
+        pass
+    try:
+        if win:
+            r = subprocess.run(["arp", "-a"], capture_output=True, text=True,
+                               timeout=30, encoding="utf-8", errors="replace")
+        else:
+            r = subprocess.run(["ip", "neigh"], capture_output=True, text=True,
+                               timeout=30, encoding="utf-8", errors="replace")
+        for ip in parse_arp_ips(r.stdout or ""):
+            add("%s/24" % ip, "сосед из ARP-кэша (кандидат /24)")
+    except Exception:
+        pass
+    return nets
+
+
+def group_new_nets(ips, targets, limit=RECON_MAX_NETS):
+    """IP-ответы => /24-кандидаты: приватные блоки, не покрытые существующими целями.
+    Возвращает [(cidr, desc)]."""
+    out, seen = [], set()
+    known = [t["net"] for t in targets]
+    for ip in ips:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        n = ipaddress.ip_network("%s/24" % ip, strict=False)
+        c = str(n)
+        if c in seen:
+            continue
+        seen.add(c)
+        if any(a in k for k in known):
+            continue
+        if not any(n.subnet_of(ipaddress.ip_network(s)) for s in RECON_SUPERNETS):
+            continue
+        out.append((c, "обнаружено разведкой (responder %s)" % ip))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def add_recon_target(ctx, cidr, desc):
+    t = {"cidr": cidr, "desc": desc, "kind": "recon", "site": None, "vlan": None,
+         "net": ipaddress.ip_network(cidr)}
+    ctx["targets"].append(t)
+    ctx.setdefault("recon_nets", []).append([cidr, desc])
+    return t
+
+
+def phase_recon(ctx):
+    """ЭТАП 0 (-s/--scan): где бы ни были подсети — ищем их сами.
+    1) маршруты/интерфейсы/ARP-соседи ОС   2) masscan по приватным блокам
+    3) ответившие => /24 в очередь          4) traceroute => хопы => ещё подсети.
+    Найденное объединяется с целями из -f/--cidr и уходит в общий пайплайн."""
+    args = ctx["args"]
+    targets = ctx["targets"]
+
+    def candidate_ok(cidr):
+        try:
+            n = ipaddress.ip_network(cidr)
+        except ValueError:
+            return False
+        return any(n.subnet_of(ipaddress.ip_network(s)) for s in RECON_SUPERNETS)
+
+    # --- 1) маршруты/интерфейсы/ARP из ОС ---
+    added_local = 0
+    for cidr, desc in recon_local_nets():
+        n = ipaddress.ip_network(cidr)
+        if any(n == t["net"] or n.subnet_of(t["net"]) for t in targets):
+            continue
+        if not candidate_ok(cidr):
+            continue
+        add_recon_target(ctx, cidr, desc)
+        added_local += 1
+        print("        + %s (%s)" % (cidr, desc))
+    print("  [1/4] Маршруты/интерфейсы/ARP ОС: новых подсетей %d" % added_local)
+
+    # --- 2) массовый masscan по приватным блокам ---
+    sweep_ips = []
+    if masscan_ready(ctx):
+        ports = ",".join(str(p) for p in (args.recon_ports or RECON_PORTS_DEFAULT))
+        n_ports = len(ports.split(","))
+        pkts = sum(ipaddress.ip_network(s).num_addresses for s in RECON_SUPERNETS) * n_ports
+        est_min = pkts / max(args.masscan_rate, 1) / 60
+        print("  [2/4] masscan по приватным блокам (%s): порты %s, rate=%d pps (~%.0f мин)"
+              % (", ".join(RECON_SUPERNETS), ports, args.masscan_rate, est_min))
+        xml = ctx["rawdir"] / "00_recon_supernet.xml"
+        cmd = [ctx["masscan"]] + RECON_SUPERNETS + [
+            "-p", ports, "--rate", str(args.masscan_rate),
+            "--retries", str(args.masscan_retries), "-oX", str(xml)]
+        run_masscan(cmd)
+        ctx["scan_cmds"].append(" ".join(cmd))
+        sweep_ips = [e["ip"] for e in parse_masscan_xml(xml)]
+        print("        ответивших хостов: %d" % len(sweep_ips))
+    else:
+        print("  [2/4] masscan недоступен — широкий проход по 10/8 и 172.16/12 пропущен"
+              " (это единственный способ найти подсети вне таблицы маршрутов)")
+
+    # --- 3) ответившие => /24-подсети в очередь ---
+    added_sweep = 0
+    for cidr, desc in group_new_nets(sweep_ips, targets):
+        add_recon_target(ctx, cidr, desc)
+        added_sweep += 1
+        print("        + %s" % cidr)
+    print("  [3/4] Новых /24 по ответившим: %d" % added_sweep)
+
+    # --- 4) traceroute до представителей новых подсетей => хопы => ещё подсети ---
+    reps, seen_n = [], set()
+    for c, _ in ctx.get("recon_nets") or []:
+        if c in seen_n:
+            continue
+        seen_n.add(c)
+        reps.append(str(ipaddress.ip_network(c).network_address + 1))
+    todo = reps[:12]
+    added_hop = 0
+    if todo and args.topo != "off":
+        print("  [4/4] traceroute до %d подсетей: хопы = новые кандидаты" % len(todo))
+        hops_all = []
+        with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+            futs = {ex.submit(traceroute_one, ip, args.tracert_hops, args.tracert_wait, 90): ip
+                    for ip in todo}
+            for f in as_completed(futs):
+                try:
+                    hops_all.extend(f.result()[1])
+                except Exception:
+                    pass
+        for cidr, desc in group_new_nets(hops_all, targets):
+            add_recon_target(ctx, cidr, desc)
+            added_hop += 1
+            print("        + %s (хоп)" % cidr)
+        print("        по хопам: +%d" % added_hop)
+    else:
+        print("  [4/4] traceroute-разведка: нет целей (или --topo off)")
+
+    total = added_local + added_sweep + added_hop
+    if total:
+        print("  [+] Разведка: в очередь добавлено подсетей: %d (всего целей: %d)"
+              % (total, len(ctx["targets"])))
+    else:
+        print("  Разведка новых подсетей не нашла — скан по явно указанным целям")
+
+
 def phase_deep_probe(ctx):
     """«Тёмные» подсети (0 живых после discovery): ищем хосты БЕЗ ping-подтверждения —
     nmap -Pn по сигнатурным портам (AD/DC 88+389+135, Synology 5000/5001, ...).
@@ -2838,6 +3061,7 @@ def save_progress(ctx, phase_done):
                 "targets": [t["cidr"] for t in ctx["targets"]],
                 "scanned_cidrs": sorted(ctx.get("scanned_cidrs") or ()),
                 "deep_done": sorted(ctx.get("deep_done") or ()),
+                "recon_nets": ctx.get("recon_nets") or [],
                 "file_errors": ctx.get("file_errors") or [],
                 "started": ctx["t_start"].isoformat(timespec="seconds"),
                 "updated": datetime.now().isoformat(timespec="seconds"),
@@ -3063,6 +3287,37 @@ def self_test(args):
     except Exception as e:
         print("  DOT FAIL:", e)
         fails += 1
+    # --- разведка (-s): парсеры маршрутов/ARP + группировка IP в /24 ---
+    win_rt = ("==========================================================================\n"
+              "Active Routes:\n"
+              "Network Destination        Netmask          Gateway       Interface  Metric\n"
+              "          0.0.0.0          0.0.0.0      10.10.10.1     10.10.10.5     25\n"
+              "         10.10.0.0      255.255.0.0      10.10.10.1     10.10.10.5     25\n"
+              "       10.10.10.0    255.255.255.0         on-link     10.10.10.5    281\n"
+              "        127.0.0.0        255.0.0.0         on-link         127.0.0.1    331\n")
+    rw = set(parse_routes_windows(win_rt))
+    ok_rt = {"10.10.0.0/16", "10.10.10.0/24", "127.0.0.0/8"}.issubset(rw) and "0.0.0.0/0" in rw
+    lx_rt = ("default via 10.10.10.1 dev eth0\n"
+             "10.10.10.0/24 dev eth0 proto kernel scope link src 10.10.10.5\n"
+             "10.10.20.0/24 via 10.10.10.1 dev eth0 metric 20\n"
+             "172.16.5.0/24 via 10.10.10.1 dev eth0\n")
+    rl = set(parse_routes_linux(lx_rt))
+    ok_lx = {"10.10.10.0/24", "10.10.20.0/24", "172.16.5.0/24"}.issubset(rl)
+    arps = parse_arp_ips("  10.10.10.1        aa-bb-cc-dd-ee-ff     dynamic\n"
+                         "  10.10.10.7  ff-ee-dd  static\n"
+                         "10.10.30.9 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n")
+    ok_arp = set(arps) == {"10.10.10.1", "10.10.10.7", "10.10.30.9"}
+    tgt_t = [{"net": ipaddress.ip_network("10.10.10.0/24")}]
+    gn = group_new_nets(["10.10.50.3", "10.10.50.9", "10.10.60.2", "8.8.8.8", "10.10.10.1"],
+                        tgt_t)
+    gn_c = [c for c, _ in gn]
+    ok_gn = (gn_c == ["10.10.50.0/24", "10.10.60.0/24"]
+             and "8.8.8.8" not in str(gn) and "10.10.10.0/24" not in gn_c)
+    print("  разведка: маршруты Win %s | Linux %s | ARP %s | группировка /24 %s"
+          % ("OK" if ok_rt else "FAIL", "OK" if ok_lx else "FAIL",
+             "OK" if ok_arp else "FAIL", "OK" if ok_gn else "FAIL"))
+    fails += (0 if ok_rt else 1) + (0 if ok_lx else 1) + (0 if ok_arp else 1) + (0 if ok_gn else 1)
+
     # --- masscan XML-парсер ---
     mc_xml = ctx["rawdir"] / "masscan_sample.xml"
     mc_xml.write_text(
@@ -3110,6 +3365,10 @@ def parse_args():
     scope.add_argument("--cidr", action="append", default=[], help="добавить сеть/подсеть вручную")
     scope.add_argument("--host", action="append", default=[], help="добавить одиночный IP")
     scope.add_argument("--drawio", help="вытащить подсети из .drawio-карты (универсальный разбор)")
+    scope.add_argument("-s", "--scan", action="store_true",
+                      help="РАЗВЕДКА ПОДСЕТЕЙ (первый этап): маршруты/ARP из ОС + masscan "
+                           "по приватным блокам (10/8, 172.16/12, 192.168/16, 100.64/10) + "
+                           "traceroute-хопы; найденное идёт в очередь скана вместе с -f/--cidr")
     scope.add_argument("--title", help="заголовок карты сети (по умолчанию — имя файла целей)")
 
     scan = p.add_argument_group("глубина скана")
@@ -3137,6 +3396,8 @@ def parse_args():
     scan.add_argument("--masscan-chunk", type=int, default=512,
                       help="хостов на чанк TCP-фазы: чекпоинт после каждого (VPN упал — "
                            "теряется только текущий чанк)")
+    scan.add_argument("--recon-ports", default=",".join(str(p) for p in RECON_PORTS_DEFAULT),
+                      help="порты разведочного masscan по приватным блокам (меньше = быстрее)")
     scan.add_argument("--udp-ports", default=",".join(str(p_) for p_ in DEFAULT_UDP_PORTS),
                       help="UDP-порты (по умолчанию 53,123,161; нужны права админа)")
     scan.add_argument("--snmp-community", default="public")
@@ -3181,6 +3442,7 @@ def main():
     setup_console()
     args = parse_args()
     args.udp_ports = [int(x) for x in re.split(r"[,\s]+", args.udp_ports) if x]
+    args.recon_ports = [int(x) for x in re.split(r"[,\s]+", args.recon_ports) if x]
     args.deep_probe = not args.no_deep_probe
     args.ps_ports = ([int(x) for x in re.split(r"[,\s]+", args.ps_ports) if x]
                      if args.ps_ports else None)
@@ -3233,6 +3495,10 @@ def main():
         return 2
     if args.list:
         print_plan(targets)
+        if args.scan:
+            print("\n[i] -s/--scan при реальном запуске ДОБАВИТ подсети из разведки "
+                  "(маршруты/ARP ОС, masscan по приватным блокам, traceroute) — "
+                  "сейчас показан план только по явным целям")
         return 0
 
     outdir = Path(args.out) if args.out else OUT_DIR_DEFAULT
@@ -3333,6 +3599,31 @@ def main():
               "Ускорение: --ping-only, --ports fast или сократи список подсетей в файле целей." % total_addr)
 
     try:
+        # --- ЭТАП 0: разведка подсетей (-s/--scan) ---
+        if args.scan:
+            saved_recon = (resume_meta or {}).get("recon_nets") or []
+            if saved_recon:
+                merged = 0
+                for cidr, desc in saved_recon:
+                    try:
+                        n = ipaddress.ip_network(cidr)
+                    except ValueError:
+                        continue
+                    if any(n == t["net"] or n.subnet_of(t["net"]) for t in ctx["targets"]):
+                        continue
+                    ctx["targets"].append({"cidr": cidr, "desc": desc, "kind": "recon",
+                                            "site": None, "vlan": None, "net": n})
+                    ctx.setdefault("recon_nets", []).append([cidr, desc])
+                    merged += 1
+                print("[i] RESUME: подсетей из разведки прошлого запуска: %d%s"
+                      % (len(saved_recon), (" (в цели добавлено: %d)" % merged) if merged else ""))
+                print("[i] Повторная разведка пропущена (найденное уже в очереди); "
+                      "свежий проход: --fresh")
+            else:
+                banner("ЭТАП 0 · Разведка подсетей (-s): маршруты/ARP ОС + "
+                       "masscan по приватным блокам + traceroute")
+                phase_recon(ctx)
+                save_progress(ctx, "recon")
         banner("ЭТАП 1/5 · Обнаружение живых хостов (nmap -sn)")
         if args.skip_discovery:
             print("  --skip-discovery: все адреса считаются живыми")
