@@ -1,5 +1,5 @@
 <p align="right">
-  <img src="docs/logo.svg" width="150" alt="netscan logo">
+  <img src="docs/logo.jpg" width="110" alt="netscan logo">
 </p>
 
 # netscan — УНИВЕРСАЛЬНЫЙ сканер L3-сети + интерактивная карта сети
