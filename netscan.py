@@ -1370,6 +1370,97 @@ def run_nmap(cmd, stats=True):
     return "".join(out_lines)
 
 
+# ============================================================================
+#                        MASSCAN: быстрые TCP-фазы
+# (фаза 2 «TCP-порты 1-65535» и этап 1b «тёмные подсети»: асинхронный SYN,
+#  rate-based; nmap остаётся для discovery/UDP/сервисов/ОС)
+# ============================================================================
+def find_masscan(explicit=None):
+    if explicit:
+        if Path(explicit).exists():
+            return str(explicit)
+        print("[!] Указанный --masscan не найден: %s" % explicit)
+    w = shutil.which("masscan")
+    if w:
+        return w
+    for c in ("/usr/bin/masscan", "/usr/local/bin/masscan", r"C:\masscan\masscan.exe"):
+        if Path(c).exists():
+            return c
+    return None
+
+
+def parse_masscan_xml(path):
+    """masscan -oX => хосты в формате, совместимом с merge_host (только open-порты)."""
+    out = []
+    try:
+        tree = ET.parse(path)
+    except (ET.ParseError, OSError):
+        return out
+    root = tree.getroot()
+    for h in root.iter("host"):
+        addr = h.find("address")
+        ip = (addr.get("addr") if addr is not None else None) or ""
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        e = new_host(ip)
+        e["state"] = "up"  # ответил SYN-ACK => жив
+        ports = h.find("ports")
+        if ports is not None:
+            for p in ports.findall("port"):
+                st = p.find("state")
+                if st is None or st.get("state") != "open":
+                    continue
+                try:
+                    num = int(p.get("portid"))
+                except (TypeError, ValueError):
+                    continue
+                proto = p.get("protocol", "tcp")
+                e["ports"]["%s/%d" % (proto, num)] = {
+                    "port": num, "proto": proto, "service": None, "product": None,
+                    "version": None, "extrainfo": None, "tunnel": None, "scripts": {}}
+        out.append(e)
+    return out
+
+
+def run_masscan(cmd):
+    """masscan: стримим прогресс-строки (rate:/failure:/WARNING) из stdout/stderr."""
+    print("  $ " + " ".join('"%s"' % c if " " in c else c for c in cmd), flush=True)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace")
+    out_lines, err_lines = [], []
+
+    def pump_err():
+        for line in p.stderr:
+            s = line.rstrip()
+            if s and re.search(r"failure|error|WARNING|adapter", s, re.I):
+                print("    [masscan] " + s, flush=True)
+            err_lines.append(line)
+
+    th = threading.Thread(target=pump_err, daemon=True)
+    th.start()
+    for line in p.stdout:
+        out_lines.append(line)
+        s = line.rstrip()
+        if s and ("rate:" in s or "% done" in s or "waiting" in s.lower()):
+            print("    [masscan] " + s, flush=True)
+    p.wait()
+    th.join(timeout=5)
+    if p.returncode != 0:
+        tail = "".join(err_lines[-8:]) + "\n" + "".join(out_lines[-8:])
+        raise RuntimeError("masscan завершился с кодом %s:\n%s"
+                           % (p.returncode, tail.strip()[-2000:]))
+    return "".join(out_lines)
+
+
+def masscan_ready(ctx):
+    """masscan применим: бинарник есть + raw-сокеты + не выключен флагом."""
+    if not ctx.get("masscan") or not ctx["priv"] or ctx["args"].no_masscan:
+        return False
+    return True
+
+
 def new_host(ip):
     return {"ip": ip, "state": "up", "hostnames": [], "mac": None, "mac_vendor": None,
             "ports": {}, "os": None, "scripts": {}, "smb": {}, "snmp_sysdescr": None,
@@ -2284,40 +2375,89 @@ def phase_deep_probe(ctx):
         print("  Тёмных (непроверенных) подсетей нет — все цели отвечают или уже проверены -Pn")
         return
     total = sum(t["net"].num_addresses for t in dark)
-    print("  %d подсетей без живых хостов (~%d адресов): проверяю БЕЗ ping (-Pn)" % (len(dark), total))
+    print("  %d подсетей без живых хостов (~%d адресов): проверяю БЕЗ ping (-Pn)"
+          % (len(dark), total))
     print("  (хосты, у которых firewall режет ICMP/TCP-ping, ответят по открытым портам)")
-    scan = "-sS" if ctx["priv"] else "-sT"
     ports = ",".join(str(p) for p in (ctx["args"].deep_ports or DEEP_PROBE_PORTS))
-    xml = ctx["rawdir"] / "01b_deep_probe.xml"
-    cmd = [ctx["nmap"], "-Pn", "-n", scan, "--open", "-T4", "-p", ports,
-           "--max-retries", "2", "--host-timeout", "10m",
-           "--stats-every", "1m", "-oX", str(xml)]
-    if ctx["args"].min_rate:
-        cmd += ["--min-rate", str(ctx["args"].min_rate)]
-    cmd += [t["cidr"] for t in dark]
-    run_nmap(cmd)
-    deep_done.update(t["cidr"] for t in dark)
-    ctx["scan_cmds"].append(" ".join(cmd))
-    found = 0
-    known = 0
-    for e in parse_nmap_xml(xml):
-        if not e["ports"]:
-            continue  # всё закрыто/отфильтровано — за живого не считаем
-        h = hosts.setdefault(e["ip"], new_host(e["ip"]))
-        if h["state"] == "up" and h.get("ports"):
-            known += 1  # уже известен (прошлый запуск) — не считаем новым
-            continue
-        h["state"] = "up"
-        h["ports"].update(e["ports"])
-        h.setdefault("notes", []).append("не отвечает на ping-зонды; найден -Pn по открытым портам")
-        found += 1
-    assign_subnets(ctx)
-    if found:
-        print("  [+] БЕЗ ping найдено ещё хостов: %d" % found)
-    elif known:
+    use_mc = masscan_ready(ctx)
+    if use_mc:
+        print("  masscan: асинхронный SYN (rate=%d pps), подсеть за проход + чекпоинт"
+              % ctx["args"].masscan_rate)
+    else:
+        print("  nmap: подсеть за проход + чекпоинт после каждой (masscan ускорил бы: apt install masscan)")
+    found_total, known_total = 0, 0
+    for di, t in enumerate(dark, 1):
+        xml = ctx["rawdir"] / ("01b_deep_%02d.xml" % di)
+        if use_mc:
+            cmd = [ctx["masscan"], t["cidr"], "-p", ports,
+                   "--rate", str(ctx["args"].masscan_rate),
+                   "--retries", str(ctx["args"].masscan_retries), "-oX", str(xml)]
+            run_masscan(cmd)
+            entries = parse_masscan_xml(xml)
+        else:
+            scan = "-sS" if ctx["priv"] else "-sT"
+            cmd = [ctx["nmap"], "-Pn", "-n", scan, "--open", "-T4", "-p", ports,
+                   "--max-retries", "2", "--host-timeout", "10m",
+                   "--stats-every", "1m", "-oX", str(xml), t["cidr"]]
+            if ctx["args"].min_rate:
+                cmd += ["--min-rate", str(ctx["args"].min_rate)]
+            run_nmap(cmd)
+            entries = parse_nmap_xml(xml)
+        deep_done.add(t["cidr"])
+        ctx["scan_cmds"].append(" ".join(cmd))
+        found = known = 0
+        for e in entries:
+            if not e["ports"]:
+                continue  # всё закрыто/отфильтровано — за живого не считаем
+            h = hosts.setdefault(e["ip"], new_host(e["ip"]))
+            if h["state"] == "up" and h.get("ports"):
+                known += 1  # уже известен (прошлый запуск) — не считаем новым
+                continue
+            h["state"] = "up"
+            h["ports"].update(e["ports"])
+            h.setdefault("notes", []).append("не отвечает на ping-зонды; найден -Pn по открытым портам")
+            found += 1
+        assign_subnets(ctx)
+        save_progress(ctx, "deep_probe:%s" % t["cidr"])
+        print("  [%d/%d] %s: найдено %d, уже известных %d — прогресс сохранён"
+              % (di, len(dark), t["cidr"], found, known))
+        found_total += found
+        known_total += known
+    if found_total:
+        print("  [+] БЕЗ ping найдено ещё хостов: %d" % found_total)
+    elif known_total:
         print("  Новых хостов нет: все, кто ответил по портам, уже известны (прошлый запуск)")
     else:
         print("  И -Pn никого не нашёл: подсети действительно пустые или недостижимы с этой машины")
+
+
+def _phase_ports_masscan(ctx, todo):
+    """TCP 1-65535 через masscan: асинхронный SYN, чанками; после КАЖДОГО чанка —
+    чекпоинт. VPN упал по середине? Потеря только текущий чанк, не всю фазу."""
+    args = ctx["args"]
+    chunk_sz = max(16, args.masscan_chunk)
+    todo_sorted = sorted(todo, key=lambda h: ipaddress.ip_address(h["ip"]))
+    total_chunks = (len(todo_sorted) + chunk_sz - 1) // chunk_sz
+    print("  masscan: %d хостов, чанки по %d (%d шт.), rate=%d pps, retries=%d"
+          % (len(todo_sorted), chunk_sz, total_chunks, args.masscan_rate, args.masscan_retries))
+    for ci in range(total_chunks):
+        chunk = todo_sorted[ci * chunk_sz:(ci + 1) * chunk_sz]
+        xml = ctx["rawdir"] / ("02_masscan_%03d.xml" % (ci + 1))
+        cmd = [ctx["masscan"]] + [h["ip"] for h in chunk] + [
+            "-p", "1-65535", "--rate", str(args.masscan_rate),
+            "--retries", str(args.masscan_retries), "-oX", str(xml)]
+        run_masscan(cmd)
+        ctx["scan_cmds"].append(" ".join(cmd))
+        for e in parse_masscan_xml(xml):
+            h = ctx["hosts"].setdefault(e["ip"], new_host(e["ip"]))
+            merge_host(h, e)
+        for h in chunk:
+            h.setdefault("flags", {})["ports"] = True
+        save_progress(ctx, "ports:chunk %d/%d" % (ci + 1, total_chunks))
+        with_ports = sum(1 for h in chunk if h["ports"])
+        print("  [masscan] чанк %d/%d: %d хостов, открытые порты у %d — прогресс сохранён"
+              % (ci + 1, total_chunks, len(chunk), with_ports))
+    print("  masscan: TCP 1-65535 пройден по %d хостам" % len(todo_sorted))
 
 
 def phase_ports(ctx):
@@ -2330,12 +2470,20 @@ def phase_ports(ctx):
     ips = [h["ip"] for h in todo]
     if args.ports == "full":
         ports_arg = ["-p-"]
-        print("  Полный диапазон TCP (1-65535). %d хостов — это может занять часы; "
-              "Ctrl+C сохранит частичный результат. (--ports fast => top-1000)" % len(ips))
+        print("  Полный диапазон TCP (1-65535), %d хостов." % len(ips))
     elif args.ports == "fast":
         ports_arg = ["-F"]
     else:
         ports_arg = ["-p", args.ports]
+    # --- быстрый путь: masscan (асинхронный SYN) для полного диапазона ---
+    if args.ports == "full" and masscan_ready(ctx):
+        _phase_ports_masscan(ctx, todo)
+        with_ports = sum(1 for h in ctx["hosts"].values() if h["ports"])
+        print("  С открытыми TCP-портами всего: %d" % with_ports)
+        return
+    if args.ports == "full":
+        print("  nmap: может занять часы; Ctrl+C сохранит частичный результат. "
+              "(masscan сильно ускорил бы: apt install masscan; --ports fast => top-1000)")
     scan = "-sS" if ctx["priv"] else "-sT"
     xml = ctx["rawdir"] / "02_tcp_ports.xml"
     cmd = [ctx["nmap"], "-Pn", scan] + (["-n"] if args.no_dns else []) + ports_arg + [
@@ -2915,6 +3063,27 @@ def self_test(args):
     except Exception as e:
         print("  DOT FAIL:", e)
         fails += 1
+    # --- masscan XML-парсер ---
+    mc_xml = ctx["rawdir"] / "masscan_sample.xml"
+    mc_xml.write_text(
+        '<?xml version="1.0"?><masscan>'
+        '<host endtime="1"><address addr="10.10.80.31" addrtype="ipv4"/><ports>'
+        '<port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/></port>'
+        '<port protocol="tcp" portid="8080"><state state="closed" reason="reset"/></port>'
+        '</ports></host>'
+        '<host endtime="2"><address addr="10.10.80.32" addrtype="ipv4"/><ports>'
+        '<port protocol="tcp" portid="22"><state state="open" reason="syn-ack"/></port>'
+        '</ports></host>'
+        '</masscan>', encoding="utf-8")
+    mc = parse_masscan_xml(mc_xml)
+    ok_mc = (len(mc) == 2
+             and mc[0]["ip"] == "10.10.80.31" and "tcp/443" in mc[0]["ports"]
+             and "tcp/8080" not in mc[0]["ports"]
+             and mc[1]["ip"] == "10.10.80.32" and "tcp/22" in mc[1]["ports"]
+             and mc[1]["state"] == "up")
+    print("  masscan-XML парсер: %s" % ("OK" if ok_mc else "FAIL"))
+    fails += 0 if ok_mc else 1
+
     try:
         args.render = False
         finalize(ctx, partial=False)
@@ -2957,6 +3126,17 @@ def parse_args():
                            "(по умолчанию встроенный набор: базовые + AD/DC + NAS + камеры)")
     scan.add_argument("--deep-ports", default=",".join(str(p) for p in DEEP_PROBE_PORTS),
                       help="порты для -Pn-проверки тёмных подсетей (по умолчанию сигнатурный набор)")
+    scan.add_argument("--no-masscan", action="store_true",
+                      help="не использовать masscan для TCP-фаз (только nmap)")
+    scan.add_argument("--masscan", help="путь к masscan (иначе ищется в PATH)")
+    scan.add_argument("--masscan-rate", type=int, default=50000,
+                      help="скорость masscan, пакетов/сек (по умолчанию 50000; "
+                           "через VPN — снизь, если потери)")
+    scan.add_argument("--masscan-retries", type=int, default=2,
+                      help="ретрансмиссии masscan (по умолчанию 2 — устойчивость к потерям)")
+    scan.add_argument("--masscan-chunk", type=int, default=512,
+                      help="хостов на чанк TCP-фазы: чекпоинт после каждого (VPN упал — "
+                           "теряется только текущий чанк)")
     scan.add_argument("--udp-ports", default=",".join(str(p_) for p_ in DEFAULT_UDP_PORTS),
                       help="UDP-порты (по умолчанию 53,123,161; нужны права админа)")
     scan.add_argument("--snmp-community", default="public")
@@ -3095,6 +3275,7 @@ def main():
         return 3
     priv = check_privileged(nmap)
     nmap_ver = nmap_version(nmap)
+    masscan = find_masscan(args.masscan)
 
     scripts = args.scripts
     if args.extra_scripts:
@@ -3102,6 +3283,7 @@ def main():
 
     ctx = {
         "args": args, "targets": targets, "hosts": {}, "nmap": nmap,
+        "masscan": masscan,
         "priv": priv, "nmap_ver": nmap_ver, "outdir": outdir, "rawdir": rawdir,
         "scripts": scripts, "scan_cmds": [], "t_start": datetime.now(),
         "local_ips": local_ips(), "gw_hints": gw_hints_from_file(file_targets),
@@ -3119,6 +3301,13 @@ def main():
           (len(targets), total_addr, nmap_ver,
            "администратор (SYN/UDP/OS/traceroute)" if priv
            else "БЕЗ прав (TCP connect/tracert; для качества — запусти от администратора)"))
+    if masscan_ready(ctx):
+        print("[i] masscan найден: TCP 1-65535 и тёмные подсети — асинхронный SYN "
+              "(rate=%d pps, чанки по %d хостов, чекпоинт после каждого чанка)"
+              % (args.masscan_rate, args.masscan_chunk))
+    elif not args.no_masscan and args.ports == "full":
+        print("[i] masscan НЕ найден — полный TCP пойдёт через nmap (медленно). "
+              "Ускорение в разы: apt install masscan")
     if priv is False:
         print("[i] Рекомендация: запусти консоль «От имени администратора» — "
               "включатся SYN-скан, UDP (SNMP!), детект ОС и nmap traceroute.")
