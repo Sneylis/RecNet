@@ -1,0 +1,27 @@
+# netscan — что НЕ публикуем на GitHub
+
+# Результаты сканирования (JSON с твоими хостами, HTML/PNG карты, сырые XML nmap,
+# чекпоинты прерванных сканов) — приватные данные твоей сети
+out/
+
+# Кэш иконок Iconify — генерируется сам при первом прогоне с интернетом
+iconify_cache.json
+
+# Твои файлы целей и drawio-карты — содержат реальную структуру сети, не публикуй
+targets.txt
+targets_*.txt
+*.drawio
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# --- IDE / ОС ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
